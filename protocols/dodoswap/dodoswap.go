@@ -50,9 +50,11 @@ func (s *DODOSwap) AmountOut() *big.Int {
 func (s *DODOSwap) AmountsReliable() bool { return false }
 
 // ParseSwap parses a DODOSwap log into a DODOSwap struct.
+// DODOSwap(address fromToken, address toToken, uint256 fromAmount, uint256 toAmount, address trader, address receiver)
+// requires 1 topic and >= 6 * 32 = 192 bytes of data.
 // Returns nil if the log is not a valid swap event.
 func ParseSwap(log *types.Log) *DODOSwap {
-	if len(log.Topics) != 1 || len(log.Data) < 128 {
+	if log == nil || len(log.Topics) != 1 || len(log.Data) < 192 {
 		return nil
 	}
 

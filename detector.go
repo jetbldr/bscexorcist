@@ -17,12 +17,22 @@ import (
 // trades that merely share a pool and direction.
 const sandwichTolPercent = 15
 
-// swapLeg is one transaction's net activity on a single pool: its net swap direction and
-// the trader's signed net receipt of token0/token1 (positive = received).
+// swapDirections records each swap direction observed in one transaction on a pool.
+// Swap counts do not measure the volume traded in either direction, so retaining both
+// directions as a 2-bit set prevents dust reverse swaps (1v1 ties or 1v2+ count flips)
+// from hiding or inverting a transaction's real direction.
+type swapDirections struct {
+	token0To1 bool
+	token1To0 bool
+}
+
+// swapLeg is one transaction's aggregated activity on a single pool: the set of swap
+// directions observed, the trader's signed net receipt of token0/token1 (positive =
+// received), and whether every swap's amounts are reliable for conservation checks.
 type swapLeg struct {
-	isToken0To1 bool
-	dT0, dT1    *big.Int
-	reliable    bool
+	dirs     swapDirections
+	dT0, dT1 *big.Int
+	reliable bool
 }
 
 // DetectSandwichForBundle analyzes a bundle of transaction logs to identify potential sandwich attacks.
@@ -34,14 +44,12 @@ func DetectSandwichForBundle(bundleLogs [][]*types.Log) error {
 
 	poolLegs := make(map[common.Address][]swapLeg)
 	for _, txLogs := range bundleLogs {
-		// Collapse all swaps a single transaction makes on the same pool into one
-		// net-direction leg. A transaction that routes through the same pool several
-		// times (an aggregator split or a multi-hop arbitrage) would otherwise
-		// contribute multiple same-direction legs, fabricating a "Buy-Buy" / "Sell-Sell"
-		// prefix. A genuine sandwich keeps its front-run and back-run in separate
-		// transactions (the victim's transaction sits between them), so collapsing per
-		// transaction never hides a real attack.
-		for poolID, leg := range netLegsPerPool(txLogs) {
+		// Each entry represents one transaction's aggregated activity on a pool, so a
+		// split swap or multi-hop route within one tx can only contribute one leg of a
+		// match on this pool. A genuine sandwich keeps its front-run, victim, and
+		// back-run in separate transactions, so per-tx aggregation never hides a real
+		// attack while preventing single-tx multi-swaps from fabricating Buy-Buy-Sell.
+		for poolID, leg := range legsPerPool(txLogs) {
 			poolLegs[poolID] = append(poolLegs[poolID], leg)
 		}
 	}
@@ -55,52 +63,93 @@ func DetectSandwichForBundle(bundleLogs [][]*types.Log) error {
 	return nil
 }
 
-// netLegsPerPool reduces all swaps in a single transaction to one leg per pool: the net
-// swap direction plus the trader's signed net token0/token1 receipt. For each pool it
-// tallies token0->token1 versus the reverse and reports the majority direction; pools
-// with an equal split carry no net directional signal and are omitted.
+// legsPerPool aggregates all valid swaps in a single transaction into one leg per pool:
+// the 2-bit set of observed swap directions plus the trader's signed net token0/token1
+// receipt. Direction is never voted by swap count, so dust reverse swaps in the same
+// transaction cannot tie-drop or flip a leg's direction.
 //
-// The signed receipts are reconstructed from Abs(AmountIn)/Abs(AmountOut), which are true
-// input/output magnitudes for the protocols that mark themselves reliable. A leg is
-// reliable only if every swap on the pool is reliable (a pool is single-protocol, so this
-// is all-or-nothing in practice).
-func netLegsPerPool(txLogs []*types.Log) map[common.Address]swapLeg {
-	type tally struct {
-		token0To1, token1To0 int
-		dT0, dT1             *big.Int
-		reliable             bool
+// For reliable-amount protocols (Uniswap V2/V3/V4, PancakeSwap V4), each swap log is
+// validated individually using its raw signed trader token deltas (dT0, dT1): a valid
+// bilateral trade must strictly exchange one token for the other (dT0 < 0 && dT1 > 0 or
+// dT0 > 0 && dT1 < 0). Anomalous one-sided (zero-amount on one side), all-zero, or
+// same-sign events are ignored rather than fabricating counterparty amounts, stitching
+// unrelated one-sided logs into a bilateral leg, or downgrading the pool to unreliable
+// direction-only fallback.
+//
+// A leg is reliable only if every participating swap on the pool is reliable (a pool is
+// single-protocol, so this is all-or-nothing in practice).
+func legsPerPool(txLogs []*types.Log) map[common.Address]swapLeg {
+	type accum struct {
+		dirs     swapDirections
+		dT0, dT1 *big.Int
+		reliable bool
 	}
-	counts := make(map[common.Address]*tally)
+	byPool := make(map[common.Address]*accum)
 	for _, swap := range protocols.ParseSwapEvents(txLogs) {
 		poolID := swap.PairID()
-		t := counts[poolID]
-		if t == nil {
-			t = &tally{dT0: new(big.Int), dT1: new(big.Int), reliable: true}
-			counts[poolID] = t
-		}
-		in := new(big.Int).Abs(swap.AmountIn())
-		out := new(big.Int).Abs(swap.AmountOut())
-		if swap.IsToken0To1() {
-			// trader pays token0 (input), receives token1 (output)
-			t.token0To1++
-			t.dT0.Sub(t.dT0, in)
-			t.dT1.Add(t.dT1, out)
+		if swap.AmountsReliable() {
+			var dT0, dT1 *big.Int
+			if dp, ok := swap.(protocols.TokenDeltaProvider); ok {
+				dT0, dT1 = dp.TraderTokenDeltas()
+			} else {
+				amtIn, amtOut := swap.AmountIn(), swap.AmountOut()
+				if amtIn == nil || amtOut == nil || amtIn.Sign() == 0 || amtOut.Sign() == 0 {
+					continue
+				}
+				var in, out big.Int
+				in.Abs(amtIn)
+				out.Abs(amtOut)
+				if swap.IsToken0To1() {
+					dT0 = new(big.Int).Neg(&in)
+					dT1 = new(big.Int).Set(&out)
+				} else {
+					dT0 = new(big.Int).Set(&out)
+					dT1 = new(big.Int).Neg(&in)
+				}
+			}
+			if dT0 == nil || dT1 == nil {
+				continue
+			}
+			s0, s1 := dT0.Sign(), dT1.Sign()
+			is0To1 := s0 < 0 && s1 > 0
+			is1To0 := s0 > 0 && s1 < 0
+			if !is0To1 && !is1To0 {
+				continue
+			}
+			a := byPool[poolID]
+			if a == nil {
+				a = &accum{dT0: new(big.Int), dT1: new(big.Int), reliable: true}
+				byPool[poolID] = a
+			}
+			if is0To1 {
+				a.dirs.token0To1 = true
+			} else {
+				a.dirs.token1To0 = true
+			}
+			a.dT0.Add(a.dT0, dT0)
+			a.dT1.Add(a.dT1, dT1)
 		} else {
-			// trader pays token1, receives token0
-			t.token1To0++
-			t.dT0.Add(t.dT0, out)
-			t.dT1.Sub(t.dT1, in)
+			a := byPool[poolID]
+			if a == nil {
+				a = &accum{dT0: new(big.Int), dT1: new(big.Int), reliable: false}
+				byPool[poolID] = a
+			}
+			a.reliable = false
+			if swap.IsToken0To1() {
+				a.dirs.token0To1 = true
+			} else {
+				a.dirs.token1To0 = true
+			}
 		}
-		t.reliable = t.reliable && swap.AmountsReliable()
 	}
 
-	legs := make(map[common.Address]swapLeg, len(counts))
-	for poolID, t := range counts {
-		switch {
-		case t.token0To1 > t.token1To0:
-			legs[poolID] = swapLeg{isToken0To1: true, dT0: t.dT0, dT1: t.dT1, reliable: t.reliable}
-		case t.token1To0 > t.token0To1:
-			legs[poolID] = swapLeg{isToken0To1: false, dT0: t.dT0, dT1: t.dT1, reliable: t.reliable}
+	legs := make(map[common.Address]swapLeg, len(byPool))
+	for poolID, a := range byPool {
+		legs[poolID] = swapLeg{
+			dirs:     a.dirs,
+			dT0:      a.dT0,
+			dT1:      a.dT1,
+			reliable: a.reliable,
 		}
 	}
 	return legs
@@ -120,8 +169,8 @@ func netLegsPerPool(txLogs []*types.Log) map[common.Address]swapLeg {
 // redundant here and is skipped (it would only ever agree).
 //
 // DODO/FourMeme amounts cannot be reconciled (indexed by token, or zero), so there is
-// nothing to conserve; those pools fall back to flagging on the swap directions alone,
-// preserving prior behavior.
+// nothing to conserve; those pools fall back to flagging on the observed swap directions
+// alone, preserving mixed directions per transaction.
 func isSandwich(legs []swapLeg) bool {
 	if len(legs) < 3 {
 		return false
@@ -129,9 +178,9 @@ func isSandwich(legs []swapLeg) bool {
 
 	for _, l := range legs {
 		if !l.reliable {
-			dirs := make([]bool, len(legs))
+			dirs := make([]swapDirections, len(legs))
 			for i, leg := range legs {
-				dirs[i] = leg.isToken0To1
+				dirs[i] = leg.dirs
 			}
 			return hasDirectionalPattern(dirs)
 		}
@@ -153,20 +202,44 @@ func isSandwich(legs []swapLeg) bool {
 // several adjacent transactions, while a nearer partial sum winning excludes an incidental
 // same-direction trade that sits further out.
 //
-// The run is genuinely contiguous: an opposite-direction (or folded, see below) leg that
-// falls *inside* the run ends it, so legs on opposite sides of an interruption are never
-// stitched into one total — e.g. buy 40, sell 10, buy 60 yields front candidates 40 and
-// 60, never 100. An unrelated trade may, however, sit between the run and the victim (a
-// leading gap is skipped): real bundles do interleave an unrelated swap between the
-// front-run and the victim, yet keep the front-run itself in consecutive transactions.
+// The run is genuinely contiguous: a non-qualifying leg that falls *inside* the run ends
+// it, so legs on opposite sides of an interruption are never stitched into one total —
+// e.g. buy 40, sell 10, buy 60 yields front candidates 40 and 60, never 100. An unrelated
+// trade may, however, sit between the run and the victim (a leading gap is skipped): real
+// bundles do interleave an unrelated swap between the front-run and the victim, yet keep
+// the front-run itself in consecutive transactions.
 //
-// The signed net asset change (dT1 or dT0), not its absolute value, decides whether a leg
-// belongs to a run: a front-run leg must have actually acquired the asset (delta > 0) and
-// a back-run leg must have actually disposed of it (delta < 0). A transaction whose
-// majority swap direction disagrees with its net asset flow — e.g. two tiny buys outvoting
-// one large sell so the leg folds to "buy" while it net-sold — does not qualify and ends
-// the run just like an opposite-direction leg.
+// For mixed-direction transactions on reliable pools, signed net token flows (dT0, dT1)
+// determine economic direction and magnitude rather than swap counts:
+//   - a net buy of the asset requires observing the buy direction AND paying the quote
+//     token while receiving the asset (dQuote < 0 && dAsset > 0);
+//   - a net sell of the asset requires observing the sell direction AND receiving the
+//     quote token while paying the asset (dQuote > 0 && dAsset < 0).
+//
+// This ensures:
+//  1. A genuine front-run or back-run padded with dust reverse swaps (1v1 tie or 1v2+
+//     majority flip) still keeps its true net direction and conserved inventory size.
+//  2. A self-hedging round-trip (net zero or pure fee loss where both dT0, dT1 <= 0)
+//     qualifies in neither direction and cannot fabricate a front, victim, or back-run.
 func conserves(legs []swapLeg, buySide bool) bool {
+	isNetBuy := func(l swapLeg) bool {
+		if l.dT0 == nil || l.dT1 == nil {
+			return false
+		}
+		if buySide {
+			return l.dirs.token0To1 && l.dT0.Sign() < 0 && l.dT1.Sign() > 0
+		}
+		return l.dirs.token1To0 && l.dT0.Sign() > 0 && l.dT1.Sign() < 0
+	}
+	isNetSell := func(l swapLeg) bool {
+		if l.dT0 == nil || l.dT1 == nil {
+			return false
+		}
+		if buySide {
+			return l.dirs.token1To0 && l.dT0.Sign() > 0 && l.dT1.Sign() < 0
+		}
+		return l.dirs.token0To1 && l.dT0.Sign() < 0 && l.dT1.Sign() > 0
+	}
 	assetDelta := func(l swapLeg) *big.Int {
 		if buySide {
 			return l.dT1
@@ -175,31 +248,32 @@ func conserves(legs []swapLeg, buySide bool) bool {
 	}
 
 	for vi := range legs {
-		// A sandwiched victim trades the same direction as the front-run and net-acquires
-		// the asset (it ends up holding more of it). Skip legs that fail either: a wrong
-		// direction, or a net asset flow that contradicts the folded majority direction.
-		if legs[vi].isToken0To1 != buySide || assetDelta(legs[vi]).Sign() <= 0 {
+		// A sandwiched victim trades the same net direction as the front-run and
+		// net-acquires the asset (paying quote token, receiving asset token).
+		if !isNetBuy(legs[vi]) {
 			continue
 		}
-		// front-run partial sums: the contiguous run of legs that acquired the asset in the
-		// front direction, nearest the victim first (ascending). A leading gap of unrelated
-		// legs is skipped; the first non-qualifying leg after the run starts ends it.
+		// front-run partial sums: the contiguous run of legs that net-acquired the asset
+		// in the front direction, nearest the victim first (ascending). A leading gap of
+		// unrelated legs is skipped; the first non-qualifying leg after the run starts
+		// ends it.
 		var front []*big.Int
 		acc := new(big.Int)
 		for i := vi - 1; i >= 0; i-- {
-			if legs[i].isToken0To1 == buySide && assetDelta(legs[i]).Sign() > 0 {
+			if isNetBuy(legs[i]) {
 				acc = new(big.Int).Add(acc, assetDelta(legs[i]))
 				front = append(front, acc)
 			} else if len(front) > 0 {
 				break // interruption inside the run
 			}
 		}
-		// back-run partial sums: the contiguous run of legs that disposed the asset in the
-		// opposite direction, nearest the victim first (ascending), same gap/break rule.
+		// back-run partial sums: the contiguous run of legs that net-disposed the asset
+		// in the opposite direction, nearest the victim first (ascending), same gap/break
+		// rule.
 		var back []*big.Int
 		acc = new(big.Int)
 		for i := vi + 1; i < len(legs); i++ {
-			if legs[i].isToken0To1 != buySide && assetDelta(legs[i]).Sign() < 0 {
+			if isNetSell(legs[i]) {
 				acc = new(big.Int).Sub(acc, assetDelta(legs[i])) // accumulate the positive magnitude
 				back = append(back, acc)
 			} else if len(back) > 0 {
@@ -224,37 +298,50 @@ func conserves(legs []swapLeg, buySide bool) bool {
 	return false
 }
 
-// withinTol reports whether non-negative x and y are within sandwichTolPercent of each
-// other, measured against the larger of the two. Two zero values do not match (no volume).
+// withinTol reports whether positive x and y are within sandwichTolPercent of each other,
+// measured against the larger of the two. Non-positive or nil values never match.
 func withinTol(x, y *big.Int) bool {
+	if x == nil || y == nil || x.Sign() <= 0 || y.Sign() <= 0 {
+		return false
+	}
 	max := x
 	if y.Cmp(max) > 0 {
 		max = y
 	}
-	if max.Sign() == 0 {
-		return false
-	}
-	diff := new(big.Int).Abs(new(big.Int).Sub(x, y))
+	var diff, lhs, rhs big.Int
+	diff.Sub(x, y)
+	diff.Abs(&diff)
 	// diff/max <= sandwichTolPercent/100  <=>  diff*100 <= sandwichTolPercent*max
-	return new(big.Int).Mul(diff, big.NewInt(100)).Cmp(new(big.Int).Mul(big.NewInt(sandwichTolPercent), max)) <= 0
+	lhs.Mul(&diff, big.NewInt(100))
+	rhs.Mul(big.NewInt(sandwichTolPercent), max)
+	return lhs.Cmp(&rhs) <= 0
 }
 
-// hasDirectionalPattern reports whether swap directions contain a Buy-Buy-Sell (T,T,F) or
-// Sell-Sell-Buy (F,F,T) subsequence. A single left-to-right pass suffices: track how many
-// buys and sells have been seen so far; a sell seen after at least two buys completes
-// Buy-Buy-Sell, and a buy seen after at least two sells completes Sell-Sell-Buy.
-func hasDirectionalPattern(directions []bool) bool {
+// hasDirectionalPattern reports whether per-transaction swap direction sets contain a
+// Buy-Buy-Sell (i.token0To1 && j.token0To1 && k.token1To0) or Sell-Sell-Buy
+// (i.token1To0 && j.token1To0 && k.token0To1) subsequence across three distinct
+// transactions (i < j < k).
+//
+// A single left-to-right pass suffices: before counting the current transaction k, buys
+// and sells hold the exact counts of prior transactions (< k) that exhibited each
+// direction. Checking completion before updating counters guarantees three distinct
+// transactions even when a transaction exhibits both directions.
+func hasDirectionalPattern(directions []swapDirections) bool {
+	if len(directions) < 3 {
+		return false
+	}
 	buys, sells := 0, 0
-	for _, isBuy := range directions {
-		if isBuy {
-			if sells >= 2 {
-				return true // Sell-Sell-Buy
-			}
+	for _, d := range directions {
+		if d.token1To0 && buys >= 2 {
+			return true // Buy-Buy-Sell
+		}
+		if d.token0To1 && sells >= 2 {
+			return true // Sell-Sell-Buy
+		}
+		if d.token0To1 {
 			buys++
-		} else {
-			if buys >= 2 {
-				return true // Buy-Buy-Sell
-			}
+		}
+		if d.token1To0 {
 			sells++
 		}
 	}

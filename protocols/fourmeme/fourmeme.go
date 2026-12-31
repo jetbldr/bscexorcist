@@ -44,9 +44,10 @@ func (s *FourMemeSwap) AmountOut() *big.Int {
 func (s *FourMemeSwap) AmountsReliable() bool { return false }
 
 // ParseSwap parses a FourmemeSwap log into a FourmemeSwap struct.
+// TokenPurchase and TokenSale each carry 1 topic and 8 non-indexed static words (>= 256 bytes).
 // Returns nil if the log is not a valid swap event.
 func ParseSwap(log *types.Log) *FourMemeSwap {
-	if len(log.Topics) != 1 || len(log.Data) < 32 {
+	if log == nil || len(log.Topics) != 1 || len(log.Data) < 256 {
 		return nil
 	}
 	return &FourMemeSwap{

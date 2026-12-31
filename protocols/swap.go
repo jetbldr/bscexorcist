@@ -28,6 +28,13 @@ type SwapEvent interface {
 	AmountsReliable() bool
 }
 
+// TokenDeltaProvider is implemented by reliable-amount swap adapters to report the
+// trader's exact signed net token0/token1 balance changes for a single swap log
+// (positive = received by trader, negative = paid by trader).
+type TokenDeltaProvider interface {
+	TraderTokenDeltas() (dT0, dT1 *big.Int)
+}
+
 var (
 	// Uniswap V2 and compatible swap event signatures
 	uniswapV2SwapSignatures = map[common.Hash]bool{
@@ -64,29 +71,37 @@ func ParseSwapEvents(logs []*types.Log) []SwapEvent {
 	var swaps []SwapEvent
 
 	for _, log := range logs {
-		if len(log.Topics) == 0 {
+		if log == nil || len(log.Topics) == 0 {
 			continue
 		}
 
 		signature := log.Topics[0]
 
-		var swap SwapEvent
-		if uniswapV2SwapSignatures[signature] {
-			swap = uniswapv2.ParseSwap(log)
-		} else if uniswapV3SwapSignatures[signature] {
-			swap = uniswapv3.ParseSwap(log)
-		} else if signature == uniswapV4SwapSignature {
-			swap = uniswapv4.ParseSwap(log)
-		} else if signature == pancakeV4SwapSignature {
-			swap = pancakev4.ParseSwap(log)
-		} else if signature == dodoSwapSignature {
-			swap = dodoswap.ParseSwap(log)
-		} else if fourMemeSwapSignatures[signature] {
-			swap = fourmeme.ParseSwap(log)
-		}
-
-		if swap != nil {
-			swaps = append(swaps, swap)
+		switch {
+		case uniswapV2SwapSignatures[signature]:
+			if s := uniswapv2.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
+		case uniswapV3SwapSignatures[signature]:
+			if s := uniswapv3.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
+		case signature == uniswapV4SwapSignature:
+			if s := uniswapv4.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
+		case signature == pancakeV4SwapSignature:
+			if s := pancakev4.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
+		case signature == dodoSwapSignature:
+			if s := dodoswap.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
+		case fourMemeSwapSignatures[signature]:
+			if s := fourmeme.ParseSwap(log); s != nil {
+				swaps = append(swaps, s)
+			}
 		}
 	}
 

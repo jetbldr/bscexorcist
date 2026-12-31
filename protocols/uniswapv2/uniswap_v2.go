@@ -4,10 +4,13 @@ package uniswapv2
 import (
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/core/types"
-
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
+
+// swapWithFeeSig is Swap(address indexed sender, uint256 amount0In, uint256 amount1In,
+// uint256 amount0Out, uint256 amount1Out, address indexed to, uint256 fee) (5 static words = 160 bytes).
+var swapWithFeeSig = common.HexToHash("0x606ecd02b3e3b4778f8e97b2e03351de14224efaa5fa64e62200afc9395c2499")
 
 // V2Swap implements SwapEvent for Uniswap V2-style pools.
 type V2Swap struct {
@@ -36,9 +39,8 @@ func (s *V2Swap) AmountIn() *big.Int {
 	delta1 := new(big.Int).Sub(s.amount1Out, s.amount1In)
 	if delta0.Sign() < 0 {
 		return new(big.Int).Abs(delta0)
-	} else {
-		return new(big.Int).Abs(delta1)
 	}
+	return new(big.Int).Abs(delta1)
 }
 
 // AmountOut returns the output amount for the swap.
@@ -48,16 +50,38 @@ func (s *V2Swap) AmountOut() *big.Int {
 	if delta0.Sign() > 0 {
 		return delta0
 	}
-	return delta1
+	if delta1.Sign() > 0 {
+		return delta1
+	}
+	return big.NewInt(0)
 }
 
-// AmountsReliable reports that V2 AmountIn/AmountOut are true input/output amounts.
+// TraderTokenDeltas returns the trader's signed net token0/token1 balance changes
+// (positive = received by trader, negative = paid by trader).
+func (s *V2Swap) TraderTokenDeltas() (dT0, dT1 *big.Int) {
+	dT0 = new(big.Int).Sub(s.amount0Out, s.amount0In)
+	dT1 = new(big.Int).Sub(s.amount1Out, s.amount1In)
+	return dT0, dT1
+}
+
+// AmountsReliable reports that V2 AmountIn/AmountOut and TraderTokenDeltas carry true
+// swap amounts.
 func (s *V2Swap) AmountsReliable() bool { return true }
 
 // ParseSwap parses a Uniswap V2 swap log into a V2Swap struct.
+// Standard V2 Swap(address indexed sender, uint256, uint256, uint256, uint256, address indexed to)
+// requires 3 topics and >= 128 bytes of data; the 7-argument fee variant (0x606ecd02...)
+// requires 3 topics and >= 160 bytes of data.
 // Returns nil if the log is not a valid swap event.
 func ParseSwap(log *types.Log) *V2Swap {
-	if len(log.Data) < 128 {
+	if log == nil || len(log.Topics) != 3 {
+		return nil
+	}
+	minData := 128
+	if log.Topics[0] == swapWithFeeSig {
+		minData = 160
+	}
+	if len(log.Data) < minData {
 		return nil
 	}
 
